@@ -155,6 +155,17 @@ def make_combined_video(demo_number):
             if DEBUG: print()
             # assert round(metadata['record_frequency']) == freq
         rgb_timestamps.append(np.array(metadata["timestamps"]) / 1000)
+        n_frames, n_ts = len(rgb_frames[j]), len(rgb_timestamps[j])
+        if abs(n_frames - n_ts) == 1:
+            # Recording stopped between writing a frame and logging its timestamp.
+            n = min(n_frames, n_ts)
+            print(f"cam_{j}: {n_frames} frames vs {n_ts} timestamps; dropping the unmatched last one.")
+            rgb_frames[j], rgb_timestamps[j] = rgb_frames[j][:n], rgb_timestamps[j][:n]
+        elif n_frames != n_ts:
+            raise ValueError(
+                f"cam_{j}: {n_frames} video frames but {n_ts} "
+                "timestamps; frames cannot be time-aligned."
+            )
 
     # max_depth_value = max([np.max(x) for x in depth_frames]) * 0.5
     if use_depth:
@@ -172,6 +183,8 @@ def make_combined_video(demo_number):
         "eef_pose": [],
         "joint_pos": [],
         "rgb_frames": [],
+        "rgb_timestamps": [],
+        "rgb_frame_index": [],
         "depth_frames": [],
         "timestamp": [],
         # "controller_type"
@@ -205,6 +218,8 @@ def make_combined_video(demo_number):
 
         # pick paired rgb and depth frames. Just pick the frame that comes immediately before the timestamp
         curr_rgb_frames = []
+        curr_rgb_timestamps = []
+        curr_rgb_indices = []
         curr_depth_frames = []
         for j in range(num_of_cams):
             # pick the smallest value that is not negative
@@ -212,12 +227,16 @@ def make_combined_video(demo_number):
             temp[temp < 0] = np.inf
             idx = np.argmin(temp)
             curr_rgb_frames.append(rgb_frames[j][idx])
+            curr_rgb_timestamps.append(rgb_timestamps[j][idx])
+            curr_rgb_indices.append(idx)
             if use_depth:
                 temp = cmd_data['timestamp'][i] - depth_timestamps[j]
                 temp[temp < 0] = np.inf
                 idx = np.argmin(temp)
                 curr_depth_frames.append(depth_frames[j][idx])
         output_data[f"rgb_frames"].append(curr_rgb_frames)
+        output_data["rgb_timestamps"].append(curr_rgb_timestamps)
+        output_data["rgb_frame_index"].append(curr_rgb_indices)
         if use_depth:
             output_data[f"depth_frames"].append(curr_depth_frames)
 
