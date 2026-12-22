@@ -12,11 +12,11 @@ cd deoxys_control/deoxys && ./auto_scripts/auto_gripper.sh config/charmander.yml
 # deoxys_control
 from deoxys.franka_interface import FrankaInterface
 import deoxys.proto.franka_interface.franka_controller_pb2 as franka_controller_pb2
-from deoxys.utils.config_utils import get_default_controller_config
+from deoxys.utils.config_utils import YamlConfig, get_default_controller_config, verify_controller_config
 from deoxys.utils.log_utils import get_deoxys_example_logger
 # from examples.osc_control import move_to_target_pose, deltas_move
 from deoxys.experimental.motion_utils import reset_joints_to
-from deoxys.utils.transform_utils import quat2axisangle, mat2euler, mat2quat, quat_distance, quat2mat, euler2mat, axisangle2quat, quat_multiply
+from deoxys.utils.transform_utils import quat2axisangle, mat2euler, mat2quat, quat_distance, quat2mat, euler2mat, axisangle2quat, quat_multiply, clip_translation
 
 # General
 import numpy as np
@@ -38,6 +38,22 @@ from matplotlib import pyplot as plt
 
 # Directory containing charmander.yml and other configs (next to this script).
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs")
+# Teleop controller config and per-tick clips (openteach franka.py), mirrored by 5_control_robot_using_VLA.py.
+TELEOP_CONTROLLER_CFG = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "config", "controllers", "osc-pose-controller-velocity.yml",
+)
+TRANSLATION_VELOCITY_LIMIT = 0.1
+ROTATION_VELOCITY_LIMIT = 0.5
+RESET_JOINT_POSITIONS = [
+    0.09162008114028396,
+    -0.19826458111314524,
+    -0.01990020486871322,
+    -2.4732269941140346,
+    -0.01307073642274261,
+    2.30396583422025,
+    0.8480939705504309,
+]
 
 parser = argparse.ArgumentParser(description="Replay demonstrations from .pkl or RLDS files.")
 parser.add_argument(
@@ -74,9 +90,13 @@ parser.add_argument(
     help="Directory containing charmander.yml.",
 )
 parser.add_argument(
-    "--control-freq", type=float, default=15.0,
-    help="Control frequency (Hz) for replay. Higher is faster; match the "
-         "data collection rate (~15 Hz) for real-time playback.",
+    "--control-freq", type=float, default=30.0,
+    help="Control command rate (Hz). Default 30, the teleop command rate.",
+)
+parser.add_argument(
+    "--step-period", type=float, default=0.167,
+    help="(rlds) Duration of one RLDS step in seconds; use the step period "
+         "printed by 3_convert_data_to_rlds.py.",
 )
 
 DEFAULT_CONTROLLER = EasyDict({
@@ -105,22 +125,48 @@ DEFAULT_CONTROLLER = EasyDict({
     }
 })
 
+def _track_target(robot_interface, controller_cfg, target_pos, target_rot, gripper_cmd, num_steps):
+    """Send `num_steps` full pose-error commands toward the target, like teleop and 5_control."""
+    target_quat = mat2quat(target_rot)
+    for _ in range(num_steps):
+        pose = robot_interface.last_eef_pose
+        current_quat = mat2quat(pose[:3, :3])
+        if np.dot(target_quat, current_quat) < 0.0:
+            current_quat = -current_quat
+        axis_angle = quat2axisangle(quat_distance(target_quat, current_quat)).flatten()
+        action_pos, _ = clip_translation(target_pos - pose[:3, 3], TRANSLATION_VELOCITY_LIMIT)
+        action_rot = np.clip(axis_angle, -ROTATION_VELOCITY_LIMIT, ROTATION_VELOCITY_LIMIT)
+        robot_interface.control(
+            controller_type="OSC_POSE",
+            action=action_pos.tolist() + action_rot.tolist() + [gripper_cmd],
+            controller_cfg=controller_cfg,
+        )
+
+
+def _reset_to_demo_start(robot_interface, demo_pkl_path):
+    """Move to the demo's first recorded joint config (falls back to the default home)."""
+    joints = RESET_JOINT_POSITIONS
+    if os.path.isfile(demo_pkl_path):
+        with open(demo_pkl_path, "rb") as f:
+            joints = list(np.asarray(pkl.load(f)["joint_pos"][0]).flatten())
+    else:
+        print(f"Source pkl {demo_pkl_path} not found; starting from the default home pose.")
+    reset_joints_to(robot_interface, joints)
+
+
 def replay_from_rlds(args):
+    """Replay RLDS actions open-loop through the same executor as 5_control_robot_using_VLA.py.
+
+    Reports how far the achieved trajectory drifts from the recorded one, which
+    measures executor fidelity independently of the model.
+    """
     robot_interface = FrankaInterface(
         os.path.join(args.config_dir, 'charmander.yml'), use_visualizer=False,
         control_freq=args.control_freq,
         state_freq=200
     )
-    reset_joint_positions = [
-            0.09162008114028396,
-            -0.19826458111314524,
-            -0.01990020486871322,
-            -2.4732269941140346,
-            -0.01307073642274261,
-            2.30396583422025,
-            0.8480939705504309,
-        ]
-    reset_joints_to(robot_interface, reset_joint_positions)
+    controller_cfg = verify_controller_config(YamlConfig(TELEOP_CONTROLLER_CFG).as_easydict())
+    steps_per_action = max(1, round(args.step_period * args.control_freq))
 
     # Load demonstration data
     if args.rlds_builder_dir:
@@ -150,49 +196,43 @@ def replay_from_rlds(args):
     else:
         episodes = ds.take(1)
 
-    # timer = FrequencyTimer(15)
     for episode in episodes:
-        # Report which source demo this episode came from.
         print(f"Replaying RLDS episode from: {_file_path(episode)}")
-        for st in episode['steps']:
-            # breakpoint()
-            # timer.start_loop()
-            action = st['action'].numpy()  # deltas for (x, y, z, r, p, y, gripper)
-            state = st['observation']['state'].numpy()  # [xyz(3), euler(3), pad(1), gripper(1)]
-            cv2.imshow("image", st['observation']['image'].numpy()[:, :, ::-1])  # convert to BGR for cv2
+        print(f"{steps_per_action} commands at {args.control_freq:g} Hz per step.")
+        steps = list(episode['steps'])
+        _reset_to_demo_start(robot_interface, _file_path(episode))
+
+        pose = robot_interface.last_eef_pose
+        target_pos, target_rot = pose[:3, 3].copy(), pose[:3, :3].copy()
+        start_measured = target_pos.copy()
+        start_recorded = steps[0]['observation']['state'].numpy()[:3]
+        errors = []
+        for k, st in enumerate(steps):
+            action = st['action'].numpy()  # [dxyz (world), deuler xyz (body), gripper (1 open)]
+            cv2.imshow("image", st['observation']['image'].numpy()[:, :, ::-1])
             if cv2.waitKey(1) & 0xFF == ord('q'):
                 break
 
-            # DEFAULT_CONTROLLER is is_delta=False, so it expects an ABSOLUTE
-            # target pose. The RLDS action is a delta, so reconstruct the
-            # absolute pose from the current EEF state exactly like the pkl path:
-            #   abs_pos  = cur_pos + delta_pos
-            #   abs_quat = delta_quat * cur_quat
-            #
-            # The RLDS euler angles were produced by 3_convert_data_to_rlds.py
-            # with scipy's as_euler("xyz") (extrinsic xyz == Rz*Ry*Rx). deoxys'
-            # euler2mat uses the REVERSE order (Rx*Ry*Rz), so reconstruct with
-            # scipy here to match the convention the dataset was written with,
-            # otherwise the wrist/yaw rotates the wrong way.
-            delta_pos = action[:3]
-            delta_quat = mat2quat(R.from_euler("xyz", action[3:6]).as_matrix())
-            cur_pos = state[:3]
-            cur_quat = mat2quat(R.from_euler("xyz", state[3:6]).as_matrix())
+            target_pos = target_pos + action[:3]
+            target_rot = target_rot @ R.from_euler("xyz", action[3:6]).as_matrix()
+            # RLDS gripper: 1.0 == open, 0.0 == close; deoxys: -1 open, +1 close.
+            gripper_cmd = -1.0 if action[6] >= 0.5 else 1.0
+            _track_target(
+                robot_interface, controller_cfg, target_pos, target_rot, gripper_cmd, steps_per_action
+            )
 
-            target_pos = cur_pos + delta_pos
-            target_axisangle = quat2axisangle(quat_multiply(delta_quat, cur_quat))
-            arm_action = np.concatenate([target_pos, target_axisangle])
-            full_action = np.concatenate([arm_action, [action[6]]])  # include the gripper value too
-            print(" ".join(f"{v:+8.4f}" for v in full_action))
-            robot_interface.control(
-                    controller_type='OSC_POSE',
-                    action=arm_action,
-                    controller_cfg=DEFAULT_CONTROLLER,
-                )
-            # RLDS gripper: 1.0 == open, 0.0 == close. gripper_control expects
-            # {-1 (open), +1 (close)}, so map back.
-            robot_interface.gripper_control(-1 if action[6] >= 0.5 else 1)
-            # timer.end_loop()
+            if k + 1 < len(steps):
+                recorded = steps[k + 1]['observation']['state'].numpy()[:3] - start_recorded
+                measured = robot_interface.last_eef_pose[:3, 3] - start_measured
+                errors.append(np.linalg.norm(measured - recorded))
+                print(f"step {k:03d} action "
+                      + " ".join(f"{v:+8.4f}" for v in action)
+                      + f" | pos err vs recording {errors[-1] * 1000:6.1f} mm")
+
+        if errors:
+            errors = np.asarray(errors) * 1000
+            print(f"Position error vs recording (relative to start): mean {errors.mean():.1f} mm, "
+                  f"max {errors.max():.1f} mm, final {errors[-1]:.1f} mm")
 
 
 
